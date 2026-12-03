@@ -5,6 +5,10 @@ on:
     tags:
       - "v*.*.*"
 
+# softprops/action-gh-release uploads the assets with the job token.
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
   TERM: xterm
