@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use librespot_metadata::audio::{AudioItem, UniqueFields};
 use rspotify::model::PlayableItem;
 
 use crate::library::Library;
@@ -20,6 +21,66 @@ pub enum Playable {
 }
 
 impl Playable {
+    /// Build a [Playable] from the metadata librespot loaded for a track. This is what is known
+    /// about tracks that were not started from within ncspot, but by another Spotify Connect
+    /// client. Returns `None` for items ncspot can't represent, like local files.
+    pub fn from_audio_item(item: &AudioItem) -> Option<Self> {
+        let id = item.track_id.to_id().ok()?;
+        let cover_url = item
+            .covers
+            .iter()
+            .max_by_key(|cover| cover.width)
+            .map(|cover| cover.url.clone());
+
+        match &item.unique_fields {
+            UniqueFields::Track {
+                artists,
+                album,
+                album_artists,
+                number,
+                disc_number,
+                ..
+            } => Some(Self::Track(Track {
+                uri: item.uri.clone(),
+                title: item.name.clone(),
+                track_number: *number,
+                disc_number: *disc_number as i32,
+                duration: item.duration_ms,
+                artists: artists.iter().map(|artist| artist.name.clone()).collect(),
+                artist_ids: artists
+                    .iter()
+                    .filter_map(|artist| artist.id.to_id().ok())
+                    .collect(),
+                album: Some(album.clone()),
+                album_id: None,
+                album_artists: album_artists.clone(),
+                cover_url,
+                url: format!("https://open.spotify.com/track/{id}"),
+                id: Some(id),
+                added_at: None,
+                list_index: 0,
+                is_local: false,
+                is_playable: Some(true),
+            })),
+            UniqueFields::Episode {
+                description,
+                publish_time,
+                ..
+            } => Some(Self::Episode(Episode {
+                id,
+                uri: item.uri.clone(),
+                duration: item.duration_ms,
+                name: item.name.clone(),
+                description: description.clone(),
+                release_date: publish_time.date().to_string(),
+                cover_url,
+                added_at: None,
+                list_index: 0,
+            })),
+            UniqueFields::Local { .. } => None,
+        }
+    }
+
     pub fn format(playable: &Self, formatting: &str, library: &Library) -> String {
         formatting
             .replace(

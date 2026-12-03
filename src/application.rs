@@ -145,18 +145,13 @@ impl Application {
         let playback_state = configuration.state().playback_state.clone();
         let queue_state = configuration.state().queuestate.clone();
 
-        if queue.get_current().is_some() {
-            queue.load_current(
-                playback_state == PlaybackState::Playing,
-                queue_state.track_progress.as_millis() as u32,
-            );
-            match playback_state {
-                PlaybackState::Stopped => {
-                    spotify.stop();
-                }
-                PlaybackState::Paused | PlaybackState::Playing | PlaybackState::Default => {
-                    spotify.pause();
-                }
+        match playback_state {
+            PlaybackState::Stopped => {}
+            PlaybackState::Paused | PlaybackState::Playing | PlaybackState::Default => {
+                queue.restore(
+                    playback_state == PlaybackState::Playing,
+                    queue_state.track_progress.as_millis() as u32,
+                );
             }
         }
 
@@ -186,6 +181,8 @@ impl Application {
         cmd_manager.register_all();
         cmd_manager.register_keybindings(&mut cursive);
 
+        let pending_count = cmd_manager.pending_count();
+
         cursive.set_user_data(Rc::new(UserDataInner { cmd: cmd_manager }));
 
         let search =
@@ -198,13 +195,22 @@ impl Application {
         #[cfg(feature = "cover")]
         let coverview = ui::cover::CoverView::new(queue.clone(), library.clone(), &configuration);
 
-        let status = ui::statusbar::StatusBar::new(queue.clone(), Arc::clone(&library));
+        let status = ui::statusbar::StatusBar::new(
+            queue.clone(),
+            Arc::clone(&library),
+            pending_count.clone(),
+        );
 
-        let mut layout =
-            ui::layout::Layout::new(status, &event_manager, theme, Arc::clone(&configuration))
-                .screen("search", search.with_name("search"))
-                .screen("library", libraryview.with_name("library"))
-                .screen("queue", queueview);
+        let mut layout = ui::layout::Layout::new(
+            status,
+            &event_manager,
+            theme,
+            Arc::clone(&configuration),
+            pending_count,
+        )
+        .screen("search", search.with_name("search"))
+        .screen("library", libraryview.with_name("library"))
+        .screen("queue", queueview);
 
         #[cfg(feature = "cover")]
         layout.add_screen("cover", coverview.with_name("cover"));
@@ -243,6 +249,11 @@ impl Application {
         // cursive event loop
         while self.cursive.is_running() {
             self.cursive.step();
+            #[cfg(feature = "cover")]
+            self.cursive
+                .call_on_name("cover", |view: &mut ui::cover::CoverView| {
+                    view.render_to_terminal();
+                });
             #[cfg(unix)]
             for signal in signals.pending() {
                 if signal == SIGTERM || signal == SIGHUP {
@@ -281,6 +292,9 @@ impl Application {
                         if event == PlayerEvent::FinishedTrack {
                             self.queue.next(false);
                         }
+                    }
+                    Event::RemoteTrack(track) => {
+                        self.queue.adopt_remote_track(*track);
                     }
                     Event::Queue(event) => {
                         self.queue.handle_event(event);

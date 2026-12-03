@@ -96,6 +96,14 @@ impl Spotify {
         let (user_tx, user_rx) = oneshot::channel();
         spotify.start_worker(Some(user_tx))?;
         let user = ASYNC_RUNTIME.get().unwrap().block_on(user_rx).ok();
+        // a login's access token expires, the stored credentials don't
+        if let Some(saved) = Cache::new(Some(config::cache_path("librespot")), None, None, None)
+            .ok()
+            .and_then(|cache| cache.credentials())
+            .filter(|saved| saved.username == user)
+        {
+            spotify.credentials = saved;
+        }
         let volume = cfg.state().volume;
         spotify.set_volume(volume);
 
@@ -162,12 +170,18 @@ impl Spotify {
             client_id: SPOTIFY_CLIENT_ID.to_string(),
             ..Default::default()
         };
-        match env::var("http_proxy") {
-            Ok(proxy) => {
-                info!("Setting HTTP proxy {proxy}");
+        match cfg
+            .values()
+            .proxy
+            .clone()
+            .map(|proxy| proxy.trim().to_owned())
+            .or_else(|| env::var("http_proxy").ok())
+        {
+            Some(proxy) if !proxy.is_empty() => {
+                info!("Setting proxy {proxy}");
                 session_config.proxy = Url::parse(&proxy).ok();
             }
-            Err(_) => debug!("No HTTP proxy set"),
+            _ => debug!("No proxy set"),
         }
         if let Some(ap_port) = cfg.values().ap_port {
             session_config.ap_port = Some(ap_port)
@@ -277,14 +291,20 @@ impl Spotify {
         mixer.set_volume(volume);
 
         let audio_format: librespot_playback::config::AudioFormat = Default::default();
+        let backend_cfg = cfg.clone();
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
-            move || (backend)(cfg.values().backend_device.clone(), audio_format),
+            move || (backend)(backend_cfg.values().backend_device.clone(), audio_format),
         );
         let player_events = player.get_player_event_channel();
 
+        let device_name = cfg
+            .values()
+            .device_name
+            .clone()
+            .unwrap_or_else(|| "ncspot".to_string());
         let mut worker = Worker::new(
             events.clone(),
             credentials,
@@ -293,6 +313,7 @@ impl Spotify {
             session,
             player,
             mixer,
+            device_name,
         )
         .await;
         debug!("worker thread ready.");
@@ -341,7 +362,7 @@ impl Spotify {
     /// Load `track` into the [Player]. Start playing immediately if
     /// `start_playing` is true. Start playing from `position_ms` in the song.
     pub fn load(&self, track: &Playable, start_playing: bool, position_ms: u32) {
-        self.load_context(&[track.clone()], 0, start_playing, position_ms);
+        self.load_context(std::slice::from_ref(track), 0, start_playing, position_ms);
     }
 
     /// Load a queue context into the player, starting at `index`.
@@ -366,12 +387,13 @@ impl Spotify {
             return;
         }
 
-        self.send_worker(WorkerCommand::Load(
-            tracks.to_vec(),
+        self.send_worker(WorkerCommand::Load {
+            tracks: tracks.to_vec(),
             index,
             start_playing,
             position_ms,
-        ));
+            repeat: self.cfg.state().repeat.spirc_flags(),
+        });
 
         #[cfg(feature = "mpris")]
         self.send_mpris(MprisCommand::EmitMetadataStatus);
@@ -547,7 +569,7 @@ impl Spotify {
     /// Preload the given [Playable] in the [Player]. This makes sure it can be played immediately
     /// after the current [Playable] is finished.
     pub fn preload(&self, track: &Playable) {
-        self.send_worker(WorkerCommand::Preload(track.clone()));
+        self.send_worker(WorkerCommand::Preload(Box::new(track.clone())));
     }
 
     /// Shut down the worker thread.

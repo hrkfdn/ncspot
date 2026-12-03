@@ -1,12 +1,16 @@
 use crossbeam_channel::{Receiver, Sender, TryIter, unbounded};
 use cursive::{CbSink, Cursive};
 
+use crate::model::playable::Playable;
 use crate::queue::QueueEvent;
 use crate::spotify::PlayerEvent;
 
 /// Events that can be sent to and handled by the main event loop (the one drawing the TUI).
 pub enum Event {
     Player(PlayerEvent),
+    /// The player started a track on behalf of another Spotify Connect client. Sent right before
+    /// the matching [PlayerEvent::TrackChanged], so the queue can adopt tracks it doesn't know.
+    RemoteTrack(Box<Playable>),
     Queue(QueueEvent),
     SessionDied,
     IpcInput(String),

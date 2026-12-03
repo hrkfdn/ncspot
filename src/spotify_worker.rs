@@ -2,8 +2,12 @@ use crate::events::{Event, EventManager};
 use crate::model::playable::Playable;
 use crate::queue::QueueEvent;
 use crate::spotify::{PlayerEvent, PlayerStatus};
-use librespot_connect::{ConnectConfig, LoadRequest, LoadRequestOptions, PlayingTrack, Spirc};
+use librespot_connect::{
+    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
+    Spirc,
+};
 use librespot_core::SpotifyUri;
+use librespot_core::config::DeviceType;
 use librespot_core::session::Session;
 use librespot_playback::mixer::Mixer;
 use librespot_playback::player::{Player, PlayerEvent as LibrespotPlayerEvent};
@@ -20,7 +24,14 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[derive(Debug)]
 pub(crate) enum WorkerCommand {
-    Load(Vec<Playable>, usize, bool, u32),
+    Load {
+        tracks: Vec<Playable>,
+        index: usize,
+        start_playing: bool,
+        position_ms: u32,
+        /// Repeat the context, repeat the track
+        repeat: (bool, bool),
+    },
     Play,
     Pause,
     Next,
@@ -29,8 +40,11 @@ pub(crate) enum WorkerCommand {
     Seek(u32),
     SetVolume(u16),
     SetShuffle(bool),
-    SetRepeat { context: bool, track: bool },
-    Preload(Playable),
+    SetRepeat {
+        context: bool,
+        track: bool,
+    },
+    Preload(Box<Playable>),
     Shutdown,
 }
 
@@ -46,11 +60,16 @@ pub struct Worker {
     commands: UnboundedReceiverStream<WorkerCommand>,
     player_status: LibrespotPlayerStatus,
     session: Session,
+    /// Kept to stop playback, which Spirc has no command for.
+    player: Arc<Player>,
+    /// Whether a load was requested that the player has not reported a track for yet.
+    loading: bool,
     spirc: Spirc,
     spirc_task: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 impl Worker {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn new(
         events: EventManager,
         credentials: librespot_core::authentication::Credentials,
@@ -59,20 +78,27 @@ impl Worker {
         session: Session,
         player: Arc<Player>,
         mixer: Arc<dyn Mixer>,
+        device_name: String,
     ) -> Self {
         let config = ConnectConfig {
-            name: "ncspot".to_string(),
+            name: device_name,
+            device_type: DeviceType::Computer,
+            // Spirc sets the mixer to this volume, keep the one restored from the state.
+            initial_volume: mixer.volume(),
             ..Default::default()
         };
-        let (spirc, spirc_task) = Spirc::new(config, session.clone(), credentials, player, mixer)
-            .await
-            .expect("Spirc should be initialized");
+        let (spirc, spirc_task) =
+            Spirc::new(config, session.clone(), credentials, player.clone(), mixer)
+                .await
+                .expect("Spirc should be initialized");
         Self {
             events,
             player_events: UnboundedReceiverStream::new(player_events),
             commands: UnboundedReceiverStream::new(commands),
             player_status: LibrespotPlayerStatus::Stopped,
             session,
+            player,
+            loading: false,
             spirc,
             spirc_task: Box::pin(spirc_task),
         }
@@ -83,6 +109,7 @@ impl Worker {
         index: usize,
         start_playing: bool,
         position_ms: u32,
+        (repeat, repeat_track): (bool, bool),
     ) -> Result<LoadRequest, PlayerEvent> {
         let mut uris = Vec::new();
         let mut playing_track = None;
@@ -126,7 +153,13 @@ impl Worker {
         let options = LoadRequestOptions {
             start_playing,
             seek_to: position_ms,
-            context_options: None,
+            // Loading resets Spirc's options. The tracks are already in playback order, so
+            // Spirc must not shuffle them.
+            context_options: Some(LoadContextOptions::Options(Options {
+                shuffle: false,
+                repeat,
+                repeat_track,
+            })),
             playing_track: Some(PlayingTrack::Index(playing_track as u32)),
         };
 
@@ -147,19 +180,26 @@ impl Worker {
 
             tokio::select! {
                 cmd = self.commands.next() => match cmd {
-                    Some(WorkerCommand::Load(tracks, index, start_playing, position_ms)) => {
+                    Some(WorkerCommand::Load { tracks, index, start_playing, position_ms, repeat }) => {
                         if let Err(e) = self.spirc.activate() {
                             warn!("error activating spirc: {e:?}");
                         }
-                        match Self::load_request(&tracks, index, start_playing, position_ms) {
+                        // Becoming the active device reports Spirc's default options, which
+                        // are replaced by the ones of this load.
+                        self.loading = true;
+                        match Self::load_request(&tracks, index, start_playing, position_ms, repeat) {
                             Ok(req) => {
                                 info!("player loading queue context at index {index}");
                                 if let Err(e) = self.spirc.load(req) {
                                     error!("error loading track into spirc: {e:?}");
+                                    self.loading = false;
                                     self.events.send(Event::Player(PlayerEvent::FinishedTrack));
                                 }
                             }
-                            Err(event) => self.events.send(Event::Player(event)),
+                            Err(event) => {
+                                self.loading = false;
+                                self.events.send(Event::Player(event));
+                            }
                         }
                     }
                     Some(WorkerCommand::Play) => {
@@ -183,7 +223,12 @@ impl Worker {
                         }
                     }
                     Some(WorkerCommand::Stop) => {
-                        //todo!("stop spirc");
+                        // Spirc can't stop, so give up being the active device and stop the
+                        // player ourselves. Loading something makes us active again.
+                        if let Err(e) = self.spirc.disconnect(true) {
+                            error!("error disconnecting spirc: {e:?}");
+                        }
+                        self.player.stop();
                     }
                     Some(WorkerCommand::Seek(pos)) => {
                         if let Err(e) = self.spirc.set_position_ms(pos) {
@@ -267,6 +312,12 @@ impl Worker {
                         let event = PlayerEvent::VolumeChanged(volume);
                         self.events.send(Event::Player(event));
                     }
+                    Some(
+                        LibrespotPlayerEvent::ShuffleChanged { .. }
+                        | LibrespotPlayerEvent::RepeatChanged { .. },
+                    ) if self.loading => {
+                        debug!("ignoring player options reported while loading");
+                    }
                     Some(LibrespotPlayerEvent::ShuffleChanged { shuffle }) => {
                         let event = PlayerEvent::ShuffleChanged(shuffle);
                         self.events.send(Event::Player(event));
@@ -276,6 +327,12 @@ impl Worker {
                         self.events.send(Event::Player(event));
                     }
                     Some(LibrespotPlayerEvent::TrackChanged { audio_item }) => {
+                        self.loading = false;
+                        // Another Connect client may have started this track, in which case the
+                        // queue doesn't know it yet.
+                        if let Some(playable) = Playable::from_audio_item(&audio_item) {
+                            self.events.send(Event::RemoteTrack(Box::new(playable)));
+                        }
                         match audio_item.track_id.to_uri() {
                             Ok(uri) => self.events.send(Event::Player(PlayerEvent::TrackChanged(uri))),
                             Err(e) => error!("error formatting changed track uri: {e:?}"),
@@ -290,7 +347,13 @@ impl Worker {
                     },
                 },
                 _ = self.spirc_task.as_mut() => {
-                    info!("spirc task tick");
+                    // Spirc ends when it is shut down or loses its session. It can't be polled
+                    // again, the worker is restarted with a new one.
+                    info!("Spirc terminated, terminating worker");
+                    self.events.send(Event::Player(PlayerEvent::StatusChanged(
+                        PlayerStatus::Stopped,
+                    )));
+                    break;
                 },
                 // Update animated parts of the UI (e.g. statusbar during playback).
                 _ = ui_refresh.tick() => {

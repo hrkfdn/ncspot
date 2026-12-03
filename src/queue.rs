@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use log::{debug, info};
 #[cfg(feature = "notify")]
@@ -11,6 +12,7 @@ use strum_macros::Display;
 use crate::config::Config;
 use crate::library::Library;
 use crate::model::playable::Playable;
+use crate::spotify::PlayerEvent;
 use crate::spotify::PlayerStatus;
 use crate::spotify::Spotify;
 use crate::traits::ListItem;
@@ -27,7 +29,8 @@ pub enum RepeatSetting {
 }
 
 impl RepeatSetting {
-    fn spirc_flags(self) -> (bool, bool) {
+    /// Whether Spirc should repeat the context, and whether it should repeat the track.
+    pub(crate) fn spirc_flags(self) -> (bool, bool) {
         match self {
             Self::None => (false, false),
             Self::RepeatPlaylist => (true, false),
@@ -63,6 +66,9 @@ pub struct Queue {
     /// The playback order of the queue, as indices into `self.queue`.
     random_order: RwLock<Option<Vec<usize>>>,
     current_track: RwLock<Option<usize>>,
+    /// Position in the current track that was restored at startup, but not loaded into the player
+    /// yet. See [Queue::restore].
+    restore_position: RwLock<Option<u32>>,
     spotify: Spotify,
     cfg: Arc<Config>,
     library: Arc<Library>,
@@ -77,58 +83,69 @@ impl Queue {
             spotify: spotify.clone(),
             current_track: RwLock::new(queue_state.current_track),
             random_order: RwLock::new(queue_state.random_order),
+            restore_position: RwLock::new(None),
             cfg,
             library,
+        }
+    }
+
+    /// Position of the current track within the play order (shuffle-aware).
+    /// None if nothing is playing.
+    fn current_order_pos(&self) -> Option<usize> {
+        let current = (*self.current_track.read().unwrap())?;
+        Some(match self.random_order.read().unwrap().as_ref() {
+            Some(order) => order.iter().position(|&i| i == current).unwrap(),
+            None => current,
+        })
+    }
+
+    /// The `self.queue` index at play-order position `pos` (shuffle-aware).
+    fn queue_index_at(&self, pos: usize) -> usize {
+        match self.random_order.read().unwrap().as_ref() {
+            Some(order) => order[pos],
+            None => pos,
         }
     }
 
     /// The index of the next item in `self.queue` that should be played. None
     /// if at the end of the queue.
     pub fn next_index(&self) -> Option<usize> {
-        match *self.current_track.read().unwrap() {
-            Some(mut index) => {
-                let random_order = self.random_order.read().unwrap();
-                if let Some(order) = random_order.as_ref() {
-                    index = order.iter().position(|&i| i == index).unwrap();
-                }
-
-                let mut next_index = index + 1;
-                if next_index < self.queue.read().unwrap().len() {
-                    if let Some(order) = random_order.as_ref() {
-                        next_index = order[next_index];
-                    }
-
-                    Some(next_index)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
+        let next = self.current_order_pos()? + 1;
+        (next < self.queue.read().unwrap().len()).then(|| self.queue_index_at(next))
     }
 
     /// The index of the previous item in `self.queue` that should be played.
     /// None if at the start of the queue.
     pub fn previous_index(&self) -> Option<usize> {
-        match *self.current_track.read().unwrap() {
-            Some(mut index) => {
-                let random_order = self.random_order.read().unwrap();
-                if let Some(order) = random_order.as_ref() {
-                    index = order.iter().position(|&i| i == index).unwrap();
-                }
+        let pos = self.current_order_pos()?;
+        (pos > 0).then(|| self.queue_index_at(pos - 1))
+    }
 
-                if index > 0 {
-                    let mut next_index = index - 1;
-                    if let Some(order) = random_order.as_ref() {
-                        next_index = order[next_index];
-                    }
+    /// The `self.queue` index `offset` items from the current one in play
+    /// order (negative = backward), clamped to the queue bounds. None if
+    /// nothing is playing or the queue is empty.
+    fn skip_index(&self, offset: isize) -> Option<usize> {
+        let pos = self.current_order_pos()?;
+        let len = self.queue.read().unwrap().len();
+        (len > 0).then(|| {
+            let target = (pos as isize + offset).clamp(0, len as isize - 1) as usize;
+            self.queue_index_at(target)
+        })
+    }
 
-                    Some(next_index)
-                } else {
-                    None
-                }
-            }
-            None => None,
+    /// Skip `offset` items forward (positive) or backward (negative) in play
+    /// order and play the destination. Lets a count-prefixed next/previous
+    /// load one track instead of stepping through (and loading) `offset`.
+    ///
+    /// Intentionally ignores repeat mode: it clamps to the queue ends rather
+    /// than wrapping like `next()` under `RepeatPlaylist`, and does not flip
+    /// `RepeatTrack` the way `next(true)` does. At an end it plays the last
+    /// (or first) track rather than stopping as stepping off the end would.
+    /// A bulk count-skip is a jump to a position, not a sequence of
+    /// end-of-queue transitions.
+    pub fn skip(&self, offset: isize) {
+        if let Some(index) = self.skip_index(offset) {
+            self.play(index, false, false);
         }
     }
 
@@ -197,15 +214,55 @@ impl Queue {
         });
     }
 
+    /// Restore the current queue item after startup, `position_ms` into the track.
+    ///
+    /// Loading a track makes ncspot the active Spotify Connect device, which takes playback away
+    /// from whichever device is playing. So unless playback should start right away, the track is
+    /// only shown as paused, and loaded once playback is resumed.
+    pub fn restore(&self, start_playing: bool, position_ms: u32) {
+        if self.get_current_index().is_none() {
+            return;
+        }
+        if start_playing {
+            self.load_current(true, position_ms);
+        } else {
+            *self.restore_position.write().unwrap() = Some(position_ms);
+            self.spotify
+                .handle_player_event(PlayerEvent::StatusChanged(PlayerStatus::Paused(
+                    Duration::from_millis(position_ms as u64),
+                )));
+        }
+    }
+
+    /// The index in `self.queue` of the item with the given `uri`. As an item can be queued more
+    /// than once, the current and the following item are preferred over earlier ones.
+    fn index_of(&self, uri: &str) -> Option<usize> {
+        let q = self.queue.read().unwrap();
+        let matches = |index: &usize| q.get(*index).is_some_and(|track| track.uri() == uri);
+        self.get_current_index()
+            .filter(matches)
+            .or_else(|| self.next_index().filter(matches))
+            .or_else(|| q.iter().position(|track| track.uri() == uri))
+    }
+
+    /// Make sure the queue contains `track`, which the player is about to play. Tracks started by
+    /// another Spotify Connect client are not part of the queue, they are inserted after the
+    /// current item.
+    pub fn adopt_remote_track(&self, track: Playable) {
+        if self.index_of(&track.uri()).is_none() {
+            debug!("adding {track:?} to the queue, it was started by another client");
+            self.insert_after_current(track);
+        }
+    }
+
     /// Move the local queue cursor to the track Spirc reports as current.
     pub fn sync_current_track(&self, uri: &str) {
-        let next = {
+        self.restore_position.write().unwrap().take();
+
+        let next = self.index_of(uri).and_then(|index| {
             let q = self.queue.read().unwrap();
-            q.iter()
-                .enumerate()
-                .find(|(_, track)| track.uri() == uri)
-                .map(|(index, track)| (index, track.clone()))
-        };
+            q.get(index).map(|track| (index, track.clone()))
+        });
 
         let Some((index, track)) = next else {
             debug!("Spirc changed to {uri}, which is not in the local queue");
@@ -401,6 +458,16 @@ impl Queue {
         }
     }
 
+    /// Insert `tracks` after the current track and play them. Does nothing for an empty list,
+    /// which would otherwise play the track after the current one.
+    pub fn play_all(&self, tracks: &[Playable], reshuffle: bool, shuffle_index: bool) {
+        if tracks.is_empty() {
+            return;
+        }
+        let index = self.append_next(tracks);
+        self.play(index, reshuffle, shuffle_index);
+    }
+
     /// Play the item at `index` in `self.queue`.
     ///
     /// `reshuffle`: Reshuffle the current order of the queue.
@@ -413,6 +480,8 @@ impl Queue {
             let mut rng = rand::rng();
             index = rng.random_range(0..queue_length);
         }
+
+        self.restore_position.write().unwrap().take();
 
         if let Some(track) = self.queue.read().unwrap().get(index).cloned() {
             let (tracks, context_index) = self.playback_context_for(index);
@@ -437,6 +506,14 @@ impl Queue {
     /// Toggle the playback. If playback is currently stopped, this will either
     /// play the next song if one is available, or restart from the start.
     pub fn toggleplayback(&self) {
+        let restore_position = self.restore_position.write().unwrap().take();
+        if let Some(position_ms) = restore_position
+            && self.get_current_index().is_some()
+        {
+            self.load_current(true, position_ms);
+            return;
+        }
+
         match self.spotify.get_current_status() {
             PlayerStatus::Playing(_) | PlayerStatus::Paused(_) => {
                 self.spotify.toggleplayback();
@@ -450,6 +527,7 @@ impl Queue {
 
     /// Stop playback.
     pub fn stop(&self) {
+        self.restore_position.write().unwrap().take();
         let mut current = self.current_track.write().unwrap();
         *current = None;
         self.spotify.stop();
@@ -569,13 +647,17 @@ impl Queue {
     }
 }
 
+/// Id of the last notification shown by ncspot
+#[cfg(all(unix, not(target_os = "macos")))]
+static LAST_NOTIFICATION_ID: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
 /// Send a notification using the desktops default notification method.
 ///
 /// `summary_txt`: A short title for the notification.
 /// `body_txt`: The actual content of the notification.
 /// `cover_url`: A URL to an image to show in the notification.
-/// `notification_id`: Unique id for a notification, that can be used to operate
-/// on a previous notification (for example to close it).
+///
+/// reuses the id of the last notification shown if possible
 #[cfg(feature = "notify")]
 pub fn send_notification(summary_txt: &str, body_txt: &str, cover_url: Option<String>) {
     let mut n = Notification::new();
@@ -598,11 +680,21 @@ pub fn send_notification(summary_txt: &str, body_txt: &str, cover_url: Option<St
         .hint(notify_rust::Hint::Transient(true))
         .hint(notify_rust::Hint::DesktopEntry("ncspot".into()));
 
+    // reuse the id of the previous notification
+    // so we replace it and not create a new one
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(notification_id) = *LAST_NOTIFICATION_ID.lock().unwrap() {
+        n.id(notification_id);
+    }
+
     match n.show() {
         Ok(handle) => {
             // only available for XDG
             #[cfg(all(unix, not(target_os = "macos")))]
-            info!("Created notification: {}", handle.id());
+            {
+                info!("Created notification: {}", handle.id());
+                *LAST_NOTIFICATION_ID.lock().unwrap() = Some(handle.id());
+            }
             #[cfg(not(all(unix, not(target_os = "macos"))))]
             drop(handle);
         }
@@ -611,7 +703,7 @@ pub fn send_notification(summary_txt: &str, body_txt: &str, cover_url: Option<St
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, RwLock};
 
     use super::*;
@@ -621,7 +713,7 @@ mod tests {
     use crate::model::track::Track;
     use crate::spotify::Spotify;
 
-    fn make_track(id: u32) -> Playable {
+    pub(crate) fn make_track(id: u32) -> Playable {
         Playable::Track(Track {
             id: Some(format!("id_{id}")),
             uri: format!("spotify:track:id_{id}"),
@@ -660,6 +752,7 @@ mod tests {
             queue: Arc::new(RwLock::new(tracks)),
             random_order: RwLock::new(None),
             current_track: RwLock::new(current),
+            restore_position: RwLock::new(None),
             spotify,
             cfg,
             library,
@@ -742,6 +835,43 @@ mod tests {
         assert_eq!(q.next_index(), None);
     }
 
+    // --- skip_index (count-prefixed next/previous) ---
+
+    #[test]
+    fn test_skip_index_forward_and_backward() {
+        let q = make_queue(
+            vec![make_track(0), make_track(1), make_track(2), make_track(3)],
+            Some(1),
+        );
+        assert_eq!(q.skip_index(2), Some(3));
+        assert_eq!(q.skip_index(-1), Some(0));
+    }
+
+    #[test]
+    fn test_skip_index_clamps_to_queue_bounds() {
+        let q = make_queue(vec![make_track(0), make_track(1), make_track(2)], Some(1));
+        assert_eq!(q.skip_index(100), Some(2));
+        assert_eq!(q.skip_index(-100), Some(0));
+    }
+
+    #[test]
+    fn test_skip_index_no_current_returns_none() {
+        let q = make_queue(vec![make_track(0), make_track(1)], None);
+        assert_eq!(q.skip_index(1), None);
+    }
+
+    #[test]
+    fn test_skip_index_respects_random_order() {
+        // Queue [0,1,2,3], current_track=2, random_order=[2,0,3,1]
+        // Position of 2 in order = 0, +2 = 2, order[2] = 3 → Some(3)
+        let q = make_queue(
+            vec![make_track(0), make_track(1), make_track(2), make_track(3)],
+            Some(2),
+        );
+        *q.random_order.write().unwrap() = Some(vec![2, 0, 3, 1]);
+        assert_eq!(q.skip_index(2), Some(3));
+    }
+
     // --- len, get_current ---
 
     #[test]
@@ -789,6 +919,106 @@ mod tests {
         let queue = q.queue.read().unwrap();
         let ids: Vec<&str> = queue.iter().map(track_id).collect();
         assert_eq!(ids, ["id_0", "id_1", "id_3", "id_4", "id_2"]);
+    }
+
+    // --- Spotify Connect: tracks started by other clients, restore ---
+
+    #[test]
+    fn test_adopt_remote_track_inserts_after_current() {
+        let q = make_queue(vec![make_track(0), make_track(1), make_track(2)], Some(1));
+        q.adopt_remote_track(make_track(9));
+        let ids: Vec<_> = q.queue.read().unwrap().iter().map(|t| t.uri()).collect();
+        assert_eq!(
+            ids,
+            [
+                "spotify:track:id_0",
+                "spotify:track:id_1",
+                "spotify:track:id_9",
+                "spotify:track:id_2"
+            ]
+        );
+        // the cursor only moves once the player reports the track
+        assert_eq!(q.get_current_index(), Some(1));
+        q.sync_current_track("spotify:track:id_9");
+        assert_eq!(q.get_current_index(), Some(2));
+    }
+
+    #[test]
+    fn test_adopt_remote_track_keeps_known_track() {
+        let q = make_queue(vec![make_track(0), make_track(1)], Some(0));
+        q.adopt_remote_track(make_track(1));
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn test_adopt_remote_track_respects_random_order() {
+        let q = make_queue(vec![make_track(0), make_track(1), make_track(2)], Some(0));
+        *q.random_order.write().unwrap() = Some(vec![2, 0, 1]);
+        q.adopt_remote_track(make_track(9));
+        q.sync_current_track("spotify:track:id_9");
+        // inserted behind the current track, in the queue and in the play order
+        assert_eq!(q.get_current_index(), Some(1));
+        assert_eq!(q.get_random_order(), Some(vec![3, 0, 1, 2]));
+    }
+
+    #[test]
+    fn test_adopt_remote_track_into_empty_queue() {
+        let q = make_queue(vec![], None);
+        q.adopt_remote_track(make_track(4));
+        q.sync_current_track("spotify:track:id_4");
+        assert_eq!(q.get_current_index(), Some(0));
+    }
+
+    #[test]
+    fn test_sync_current_track_unknown_keeps_cursor() {
+        let q = make_queue(vec![make_track(0), make_track(1)], Some(1));
+        q.sync_current_track("spotify:track:id_7");
+        assert_eq!(q.get_current_index(), Some(1));
+    }
+
+    #[test]
+    fn test_sync_current_track_prefers_following_duplicate() {
+        // the same track is queued twice, the player moves on to the second one
+        let q = make_queue(
+            vec![make_track(5), make_track(0), make_track(5), make_track(1)],
+            Some(1),
+        );
+        q.sync_current_track("spotify:track:id_5");
+        assert_eq!(q.get_current_index(), Some(2));
+        // and stays there when the same track is reported again
+        q.sync_current_track("spotify:track:id_5");
+        assert_eq!(q.get_current_index(), Some(2));
+    }
+
+    #[test]
+    fn test_restore_paused_does_not_load_until_playback_is_toggled() {
+        let q = make_queue(vec![make_track(0), make_track(1)], Some(1));
+        q.restore(false, 42_000);
+        assert_eq!(
+            q.get_spotify().get_current_status(),
+            PlayerStatus::Paused(Duration::from_secs(42))
+        );
+        assert_eq!(*q.restore_position.read().unwrap(), Some(42_000));
+
+        q.toggleplayback();
+        assert_eq!(*q.restore_position.read().unwrap(), None);
+        assert_eq!(q.get_current_index(), Some(1));
+    }
+
+    #[test]
+    fn test_restore_without_current_track_does_nothing() {
+        let q = make_queue(vec![make_track(0)], None);
+        q.restore(false, 42_000);
+        assert_eq!(q.get_spotify().get_current_status(), PlayerStatus::Stopped);
+        assert_eq!(*q.restore_position.read().unwrap(), None);
+    }
+
+    #[test]
+    fn test_play_all_empty_keeps_current() {
+        let q = make_queue(vec![make_track(0), make_track(1)], Some(0));
+        q.play_all(&[], true, true);
+        assert_eq!(q.get_current_index(), Some(0));
+        assert_eq!(q.len(), 2);
     }
 
     #[test]
