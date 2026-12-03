@@ -46,6 +46,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         name: Checkout src
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         run: rustup toolchain install
       - name: Add cross-compilation target
