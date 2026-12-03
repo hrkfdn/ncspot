@@ -202,6 +202,23 @@ Note: \<FOO\> - mandatory arg; [BAR] - optional arg
 | `add [current]`                                                  | Add selected track to playlist, if `current` is passed the currently playing track will be added                                                                                                                                                                |
 | `save [current]`                                                 | Save selected item, if `current` is passed the currently playing item will be saved                                                                                                                                                                             |
 
+## Spotify Connect
+
+While running, ncspot is a Spotify Connect device. It shows up in the device
+list of other Spotify clients under the name set with `device_name` (default:
+`ncspot`), and those clients can control it or transfer their playback to it.
+
+Tracks that another client starts on ncspot are added to the queue after the
+current one as they are played. The rest of what that client is playing, for
+example the remaining tracks of its playlist, is not shown in the queue.
+
+ncspot becomes the active device as soon as it plays something, which stops
+playback on the device that was active before. Starting ncspot does not: the
+track restored from the last session is only loaded once playback is resumed,
+unless `playback_state` is set to `"Playing"`.
+
+ncspot can't control playback on other devices.
+
 ## Remote control (IPC)
 Apart from MPRIS, ncspot will also create a domain socket on UNIX platforms (Linux, macOS, *BSD).
 The socket will be created in the platform's runtime directory. Run `ncspot info` to show the
@@ -264,6 +281,7 @@ Possible configuration values are:
 | `flip_status_indicators`        | Reverse play/pause icon meaning<sup>[2]</sup>                  | `true`, `false`                                                                       | `false`             |
 | `backend`                       | Audio backend to use                                           | String<sup>[3]</sup>                                                                  |                     |
 | `backend_device`                | Audio device to configure the backend                          | String                                                                                |                     |
+| `device_name`                   | Name of ncspot as a [Spotify Connect](#spotify-connect) device | String                                                                                | `ncspot`            |
 | `audio_cache`                   | Enable caching of audio files                                  | `true`, `false`                                                                       | `true`              |
 | `audio_cache_size`              | Maximum size of audio cache in MiB                             | Number                                                                                |                     |
 | `volnorm`                       | Enable volume normalization                                    | `true`, `false`                                                                       | `false`             |

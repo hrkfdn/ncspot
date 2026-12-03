@@ -145,18 +145,13 @@ impl Application {
         let playback_state = configuration.state().playback_state.clone();
         let queue_state = configuration.state().queuestate.clone();
 
-        if queue.get_current().is_some() {
-            queue.load_current(
-                playback_state == PlaybackState::Playing,
-                queue_state.track_progress.as_millis() as u32,
-            );
-            match playback_state {
-                PlaybackState::Stopped => {
-                    spotify.stop();
-                }
-                PlaybackState::Paused | PlaybackState::Playing | PlaybackState::Default => {
-                    spotify.pause();
-                }
+        match playback_state {
+            PlaybackState::Stopped => {}
+            PlaybackState::Paused | PlaybackState::Playing | PlaybackState::Default => {
+                queue.restore(
+                    playback_state == PlaybackState::Playing,
+                    queue_state.track_progress.as_millis() as u32,
+                );
             }
         }
 
@@ -297,6 +292,9 @@ impl Application {
                         if event == PlayerEvent::FinishedTrack {
                             self.queue.next(false);
                         }
+                    }
+                    Event::RemoteTrack(track) => {
+                        self.queue.adopt_remote_track(*track);
                     }
                     Event::Queue(event) => {
                         self.queue.handle_event(event);

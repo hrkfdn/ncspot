@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use log::{debug, info};
 #[cfg(feature = "notify")]
@@ -11,6 +12,7 @@ use strum_macros::Display;
 use crate::config::Config;
 use crate::library::Library;
 use crate::model::playable::Playable;
+use crate::spotify::PlayerEvent;
 use crate::spotify::PlayerStatus;
 use crate::spotify::Spotify;
 use crate::traits::ListItem;
@@ -63,6 +65,9 @@ pub struct Queue {
     /// The playback order of the queue, as indices into `self.queue`.
     random_order: RwLock<Option<Vec<usize>>>,
     current_track: RwLock<Option<usize>>,
+    /// Position in the current track that was restored at startup, but not loaded into the player
+    /// yet. See [Queue::restore].
+    restore_position: RwLock<Option<u32>>,
     spotify: Spotify,
     cfg: Arc<Config>,
     library: Arc<Library>,
@@ -77,6 +82,7 @@ impl Queue {
             spotify: spotify.clone(),
             current_track: RwLock::new(queue_state.current_track),
             random_order: RwLock::new(queue_state.random_order),
+            restore_position: RwLock::new(None),
             cfg,
             library,
         }
@@ -207,15 +213,55 @@ impl Queue {
         });
     }
 
+    /// Restore the current queue item after startup, `position_ms` into the track.
+    ///
+    /// Loading a track makes ncspot the active Spotify Connect device, which takes playback away
+    /// from whichever device is playing. So unless playback should start right away, the track is
+    /// only shown as paused, and loaded once playback is resumed.
+    pub fn restore(&self, start_playing: bool, position_ms: u32) {
+        if self.get_current_index().is_none() {
+            return;
+        }
+        if start_playing {
+            self.load_current(true, position_ms);
+        } else {
+            *self.restore_position.write().unwrap() = Some(position_ms);
+            self.spotify
+                .handle_player_event(PlayerEvent::StatusChanged(PlayerStatus::Paused(
+                    Duration::from_millis(position_ms as u64),
+                )));
+        }
+    }
+
+    /// The index in `self.queue` of the item with the given `uri`. As an item can be queued more
+    /// than once, the current and the following item are preferred over earlier ones.
+    fn index_of(&self, uri: &str) -> Option<usize> {
+        let q = self.queue.read().unwrap();
+        let matches = |index: &usize| q.get(*index).is_some_and(|track| track.uri() == uri);
+        self.get_current_index()
+            .filter(matches)
+            .or_else(|| self.next_index().filter(matches))
+            .or_else(|| q.iter().position(|track| track.uri() == uri))
+    }
+
+    /// Make sure the queue contains `track`, which the player is about to play. Tracks started by
+    /// another Spotify Connect client are not part of the queue, they are inserted after the
+    /// current item.
+    pub fn adopt_remote_track(&self, track: Playable) {
+        if self.index_of(&track.uri()).is_none() {
+            debug!("adding {track:?} to the queue, it was started by another client");
+            self.insert_after_current(track);
+        }
+    }
+
     /// Move the local queue cursor to the track Spirc reports as current.
     pub fn sync_current_track(&self, uri: &str) {
-        let next = {
+        self.restore_position.write().unwrap().take();
+
+        let next = self.index_of(uri).and_then(|index| {
             let q = self.queue.read().unwrap();
-            q.iter()
-                .enumerate()
-                .find(|(_, track)| track.uri() == uri)
-                .map(|(index, track)| (index, track.clone()))
-        };
+            q.get(index).map(|track| (index, track.clone()))
+        });
 
         let Some((index, track)) = next else {
             debug!("Spirc changed to {uri}, which is not in the local queue");
@@ -434,6 +480,8 @@ impl Queue {
             index = rng.random_range(0..queue_length);
         }
 
+        self.restore_position.write().unwrap().take();
+
         if let Some(track) = self.queue.read().unwrap().get(index).cloned() {
             let (tracks, context_index) = self.playback_context_for(index);
             self.spotify.load_context(&tracks, context_index, true, 0);
@@ -457,6 +505,14 @@ impl Queue {
     /// Toggle the playback. If playback is currently stopped, this will either
     /// play the next song if one is available, or restart from the start.
     pub fn toggleplayback(&self) {
+        let restore_position = self.restore_position.write().unwrap().take();
+        if let Some(position_ms) = restore_position
+            && self.get_current_index().is_some()
+        {
+            self.load_current(true, position_ms);
+            return;
+        }
+
         match self.spotify.get_current_status() {
             PlayerStatus::Playing(_) | PlayerStatus::Paused(_) => {
                 self.spotify.toggleplayback();
@@ -470,6 +526,7 @@ impl Queue {
 
     /// Stop playback.
     pub fn stop(&self) {
+        self.restore_position.write().unwrap().take();
         let mut current = self.current_track.write().unwrap();
         *current = None;
         self.spotify.stop();
@@ -694,6 +751,7 @@ pub(crate) mod tests {
             queue: Arc::new(RwLock::new(tracks)),
             random_order: RwLock::new(None),
             current_track: RwLock::new(current),
+            restore_position: RwLock::new(None),
             spotify,
             cfg,
             library,
@@ -860,6 +918,98 @@ pub(crate) mod tests {
         let queue = q.queue.read().unwrap();
         let ids: Vec<&str> = queue.iter().map(track_id).collect();
         assert_eq!(ids, ["id_0", "id_1", "id_3", "id_4", "id_2"]);
+    }
+
+    // --- Spotify Connect: tracks started by other clients, restore ---
+
+    #[test]
+    fn test_adopt_remote_track_inserts_after_current() {
+        let q = make_queue(vec![make_track(0), make_track(1), make_track(2)], Some(1));
+        q.adopt_remote_track(make_track(9));
+        let ids: Vec<_> = q.queue.read().unwrap().iter().map(|t| t.uri()).collect();
+        assert_eq!(
+            ids,
+            [
+                "spotify:track:id_0",
+                "spotify:track:id_1",
+                "spotify:track:id_9",
+                "spotify:track:id_2"
+            ]
+        );
+        // the cursor only moves once the player reports the track
+        assert_eq!(q.get_current_index(), Some(1));
+        q.sync_current_track("spotify:track:id_9");
+        assert_eq!(q.get_current_index(), Some(2));
+    }
+
+    #[test]
+    fn test_adopt_remote_track_keeps_known_track() {
+        let q = make_queue(vec![make_track(0), make_track(1)], Some(0));
+        q.adopt_remote_track(make_track(1));
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn test_adopt_remote_track_respects_random_order() {
+        let q = make_queue(vec![make_track(0), make_track(1), make_track(2)], Some(0));
+        *q.random_order.write().unwrap() = Some(vec![2, 0, 1]);
+        q.adopt_remote_track(make_track(9));
+        q.sync_current_track("spotify:track:id_9");
+        // inserted behind the current track, in the queue and in the play order
+        assert_eq!(q.get_current_index(), Some(1));
+        assert_eq!(q.get_random_order(), Some(vec![3, 0, 1, 2]));
+    }
+
+    #[test]
+    fn test_adopt_remote_track_into_empty_queue() {
+        let q = make_queue(vec![], None);
+        q.adopt_remote_track(make_track(4));
+        q.sync_current_track("spotify:track:id_4");
+        assert_eq!(q.get_current_index(), Some(0));
+    }
+
+    #[test]
+    fn test_sync_current_track_unknown_keeps_cursor() {
+        let q = make_queue(vec![make_track(0), make_track(1)], Some(1));
+        q.sync_current_track("spotify:track:id_7");
+        assert_eq!(q.get_current_index(), Some(1));
+    }
+
+    #[test]
+    fn test_sync_current_track_prefers_following_duplicate() {
+        // the same track is queued twice, the player moves on to the second one
+        let q = make_queue(
+            vec![make_track(5), make_track(0), make_track(5), make_track(1)],
+            Some(1),
+        );
+        q.sync_current_track("spotify:track:id_5");
+        assert_eq!(q.get_current_index(), Some(2));
+        // and stays there when the same track is reported again
+        q.sync_current_track("spotify:track:id_5");
+        assert_eq!(q.get_current_index(), Some(2));
+    }
+
+    #[test]
+    fn test_restore_paused_does_not_load_until_playback_is_toggled() {
+        let q = make_queue(vec![make_track(0), make_track(1)], Some(1));
+        q.restore(false, 42_000);
+        assert_eq!(
+            q.get_spotify().get_current_status(),
+            PlayerStatus::Paused(Duration::from_secs(42))
+        );
+        assert_eq!(*q.restore_position.read().unwrap(), Some(42_000));
+
+        q.toggleplayback();
+        assert_eq!(*q.restore_position.read().unwrap(), None);
+        assert_eq!(q.get_current_index(), Some(1));
+    }
+
+    #[test]
+    fn test_restore_without_current_track_does_nothing() {
+        let q = make_queue(vec![make_track(0)], None);
+        q.restore(false, 42_000);
+        assert_eq!(q.get_spotify().get_current_status(), PlayerStatus::Stopped);
+        assert_eq!(*q.restore_position.read().unwrap(), None);
     }
 
     #[test]

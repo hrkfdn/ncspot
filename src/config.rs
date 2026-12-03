@@ -86,6 +86,8 @@ pub struct ConfigValues {
     pub audio_cache_size: Option<u32>,
     pub backend: Option<String>,
     pub backend_device: Option<String>,
+    /// Name under which ncspot shows up as a Spotify Connect device.
+    pub device_name: Option<String>,
     pub volnorm: Option<bool>,
     pub volnorm_pregain: Option<f64>,
     pub notify: Option<bool>,
