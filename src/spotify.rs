@@ -96,6 +96,14 @@ impl Spotify {
         let (user_tx, user_rx) = oneshot::channel();
         spotify.start_worker(Some(user_tx))?;
         let user = ASYNC_RUNTIME.get().unwrap().block_on(user_rx).ok();
+        // a login's access token expires, the stored credentials don't
+        if let Some(saved) = Cache::new(Some(config::cache_path("librespot")), None, None, None)
+            .ok()
+            .and_then(|cache| cache.credentials())
+            .filter(|saved| saved.username == user)
+        {
+            spotify.credentials = saved;
+        }
         let volume = cfg.state().volume;
         spotify.set_volume(volume);
 
@@ -162,12 +170,18 @@ impl Spotify {
             client_id: SPOTIFY_CLIENT_ID.to_string(),
             ..Default::default()
         };
-        match env::var("http_proxy") {
-            Ok(proxy) => {
-                info!("Setting HTTP proxy {proxy}");
+        match cfg
+            .values()
+            .proxy
+            .clone()
+            .map(|proxy| proxy.trim().to_owned())
+            .or_else(|| env::var("http_proxy").ok())
+        {
+            Some(proxy) if !proxy.is_empty() => {
+                info!("Setting proxy {proxy}");
                 session_config.proxy = Url::parse(&proxy).ok();
             }
-            Err(_) => debug!("No HTTP proxy set"),
+            _ => debug!("No proxy set"),
         }
         if let Some(ap_port) = cfg.values().ap_port {
             session_config.ap_port = Some(ap_port)
@@ -277,11 +291,12 @@ impl Spotify {
         mixer.set_volume(volume);
 
         let audio_format: librespot_playback::config::AudioFormat = Default::default();
+        let backend_cfg = cfg.clone();
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
-            move || (backend)(cfg.values().backend_device.clone(), audio_format),
+            move || (backend)(backend_cfg.values().backend_device.clone(), audio_format),
         );
         let player_events = player.get_player_event_channel();
 

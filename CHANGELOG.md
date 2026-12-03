@@ -5,7 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.1]
+
+### Fixed
+
+- Playback dying on `:reconnect` an hour after logging in via the browser
+- Playback stopping when Spotify closes the connection
+- A rate limit no longer delays startup, as the current user and the Browse
+  categories load in the background, and the display name is cached
+- Playlists that failed to load, for example when rate limited, are reloaded
+  instead of staying empty
+- A failed playlist or podcast page is no longer retried forever
+- A failed load no longer removes cached playlists or saved podcasts, and
+  albums with missing tracks are loaded again when played
+- Playing an empty playlist, album or podcast no longer starts an unrelated
+  track
+- Windows: wide characters (Japanese, Chinese, Korean) no longer shift the
+  rest of the row or leave stray text behind when switching views, as the
+  Windows build now uses the crossterm backend instead of pancurses
+
+## [1.5.0]
+
+### Added
+
+- Vim-like command completion by pressing <kbd>Tab</kbd>
+- Support Vim-style numeric count prefixes for keybindings (e.g. `10j` moves
+  down 10 rows); the pending count is shown in the status bar
+- Add a `proxy` configuration option that routes all of ncspot's network
+  traffic (access point, Spotify APIs, OAuth and cover art downloads) through
+  a single proxy. Supports HTTP CONNECT proxies and SOCKS5 proxies with
+  remote DNS resolution (`socks5h://`), both with optional credentials.
+  Without this option, the `http_proxy` environment variable is still
+  honoured as before.
+
+### Changed
+
+- Replace already existing queue notifications instead of stacking new ones.
+
+## [1.4.0]
+
+### Added
+
+- Draw cover art directly in supported terminals using terminal image
+  protocols, falling back to block rendering when unsupported
+
+### Fixed
+
+- Close the Search screen with the Escape key
+- Stop discarding the Web API refresh token on every refresh, which caused
+  a new OAuth2 login to be required daily
 
 ## [1.3.4]
 
@@ -285,7 +333,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Albums with more than 50 songs not showing all the songs when viewed in the library
 - Bug that could cause items to not load until the screen is filled on bigger screens
 
-[Unreleased]: https://github.com/hrkfdn/ncspot/compare/v1.3.4...HEAD
+[1.5.1]: https://github.com/hrkfdn/ncspot/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/hrkfdn/ncspot/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/hrkfdn/ncspot/compare/v1.3.4...v1.4.0
 [1.3.4]: https://github.com/hrkfdn/ncspot/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/hrkfdn/ncspot/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/hrkfdn/ncspot/compare/v1.3.1...v1.3.2

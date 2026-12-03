@@ -31,16 +31,16 @@ jobs:
             target: x86_64-apple-darwin
             features: '--no-default-features --features rodio_backend,pancurses_backend'
           - build_target: macos-aarch64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             artifact_suffix: macos-aarch64
             features: '--no-default-features --features rodio_backend,cursive/pancurses-backend'
           - build_target: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            features: '--no-default-features --features rodio_backend,pancurses_backend,share_clipboard,notify'
+            features: '--no-default-features --features rodio_backend,crossterm_backend,share_clipboard,notify'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         name: Checkout src
       - name: Install rustup
         if: runner.os != 'Windows'
@@ -60,7 +60,7 @@ jobs:
         run: |
           sudo apt update
           sudo apt install -y ${{ matrix.dependencies }}
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
