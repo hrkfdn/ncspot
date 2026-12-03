@@ -387,12 +387,13 @@ impl Spotify {
             return;
         }
 
-        self.send_worker(WorkerCommand::Load(
-            tracks.to_vec(),
+        self.send_worker(WorkerCommand::Load {
+            tracks: tracks.to_vec(),
             index,
             start_playing,
             position_ms,
-        ));
+            repeat: self.cfg.state().repeat.spirc_flags(),
+        });
 
         #[cfg(feature = "mpris")]
         self.send_mpris(MprisCommand::EmitMetadataStatus);

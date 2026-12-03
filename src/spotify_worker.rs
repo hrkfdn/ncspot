@@ -2,7 +2,10 @@ use crate::events::{Event, EventManager};
 use crate::model::playable::Playable;
 use crate::queue::QueueEvent;
 use crate::spotify::{PlayerEvent, PlayerStatus};
-use librespot_connect::{ConnectConfig, LoadRequest, LoadRequestOptions, PlayingTrack, Spirc};
+use librespot_connect::{
+    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
+    Spirc,
+};
 use librespot_core::SpotifyUri;
 use librespot_core::config::DeviceType;
 use librespot_core::session::Session;
@@ -21,7 +24,14 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[derive(Debug)]
 pub(crate) enum WorkerCommand {
-    Load(Vec<Playable>, usize, bool, u32),
+    Load {
+        tracks: Vec<Playable>,
+        index: usize,
+        start_playing: bool,
+        position_ms: u32,
+        /// Repeat the context, repeat the track
+        repeat: (bool, bool),
+    },
     Play,
     Pause,
     Next,
@@ -30,7 +40,10 @@ pub(crate) enum WorkerCommand {
     Seek(u32),
     SetVolume(u16),
     SetShuffle(bool),
-    SetRepeat { context: bool, track: bool },
+    SetRepeat {
+        context: bool,
+        track: bool,
+    },
     Preload(Box<Playable>),
     Shutdown,
 }
@@ -49,6 +62,8 @@ pub struct Worker {
     session: Session,
     /// Kept to stop playback, which Spirc has no command for.
     player: Arc<Player>,
+    /// Whether a load was requested that the player has not reported a track for yet.
+    loading: bool,
     spirc: Spirc,
     spirc_task: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
@@ -83,6 +98,7 @@ impl Worker {
             player_status: LibrespotPlayerStatus::Stopped,
             session,
             player,
+            loading: false,
             spirc,
             spirc_task: Box::pin(spirc_task),
         }
@@ -93,6 +109,7 @@ impl Worker {
         index: usize,
         start_playing: bool,
         position_ms: u32,
+        (repeat, repeat_track): (bool, bool),
     ) -> Result<LoadRequest, PlayerEvent> {
         let mut uris = Vec::new();
         let mut playing_track = None;
@@ -136,7 +153,13 @@ impl Worker {
         let options = LoadRequestOptions {
             start_playing,
             seek_to: position_ms,
-            context_options: None,
+            // Loading resets Spirc's options. The tracks are already in playback order, so
+            // Spirc must not shuffle them.
+            context_options: Some(LoadContextOptions::Options(Options {
+                shuffle: false,
+                repeat,
+                repeat_track,
+            })),
             playing_track: Some(PlayingTrack::Index(playing_track as u32)),
         };
 
@@ -157,19 +180,26 @@ impl Worker {
 
             tokio::select! {
                 cmd = self.commands.next() => match cmd {
-                    Some(WorkerCommand::Load(tracks, index, start_playing, position_ms)) => {
+                    Some(WorkerCommand::Load { tracks, index, start_playing, position_ms, repeat }) => {
                         if let Err(e) = self.spirc.activate() {
                             warn!("error activating spirc: {e:?}");
                         }
-                        match Self::load_request(&tracks, index, start_playing, position_ms) {
+                        // Becoming the active device reports Spirc's default options, which
+                        // are replaced by the ones of this load.
+                        self.loading = true;
+                        match Self::load_request(&tracks, index, start_playing, position_ms, repeat) {
                             Ok(req) => {
                                 info!("player loading queue context at index {index}");
                                 if let Err(e) = self.spirc.load(req) {
                                     error!("error loading track into spirc: {e:?}");
+                                    self.loading = false;
                                     self.events.send(Event::Player(PlayerEvent::FinishedTrack));
                                 }
                             }
-                            Err(event) => self.events.send(Event::Player(event)),
+                            Err(event) => {
+                                self.loading = false;
+                                self.events.send(Event::Player(event));
+                            }
                         }
                     }
                     Some(WorkerCommand::Play) => {
@@ -282,6 +312,12 @@ impl Worker {
                         let event = PlayerEvent::VolumeChanged(volume);
                         self.events.send(Event::Player(event));
                     }
+                    Some(
+                        LibrespotPlayerEvent::ShuffleChanged { .. }
+                        | LibrespotPlayerEvent::RepeatChanged { .. },
+                    ) if self.loading => {
+                        debug!("ignoring player options reported while loading");
+                    }
                     Some(LibrespotPlayerEvent::ShuffleChanged { shuffle }) => {
                         let event = PlayerEvent::ShuffleChanged(shuffle);
                         self.events.send(Event::Player(event));
@@ -291,6 +327,7 @@ impl Worker {
                         self.events.send(Event::Player(event));
                     }
                     Some(LibrespotPlayerEvent::TrackChanged { audio_item }) => {
+                        self.loading = false;
                         // Another Connect client may have started this track, in which case the
                         // queue doesn't know it yet.
                         if let Some(playable) = Playable::from_audio_item(&audio_item) {

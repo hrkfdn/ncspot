@@ -29,7 +29,8 @@ pub enum RepeatSetting {
 }
 
 impl RepeatSetting {
-    fn spirc_flags(self) -> (bool, bool) {
+    /// Whether Spirc should repeat the context, and whether it should repeat the track.
+    pub(crate) fn spirc_flags(self) -> (bool, bool) {
         match self {
             Self::None => (false, false),
             Self::RepeatPlaylist => (true, false),
