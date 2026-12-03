@@ -37,10 +37,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             features: '--no-default-features --features rodio_backend,crossterm_backend,share_clipboard,notify'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@v6
+      - uses: actions/cache@v6.1.0
         name: Cache build data
         with:
           path: |
@@ -72,7 +72,7 @@ jobs:
     name: Running `cargo fmt`
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust toolchain
@@ -88,10 +88,10 @@ jobs:
     name: Running `cargo clippy`
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@v6
+      - uses: actions/cache@v6.1.0
         name: Cache build data
         with:
           path: |

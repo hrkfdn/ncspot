@@ -44,7 +44,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             features: '--no-default-features --features rodio_backend,crossterm_backend,share_clipboard,notify'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         name: Checkout src
         with:
           persist-credentials: false
@@ -60,7 +60,7 @@ jobs:
         run: |
           sudo apt update
           sudo apt install -y ${{ matrix.dependencies }}
-      - uses: actions/cache@v6
+      - uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -88,7 +88,7 @@ jobs:
             ;;
           esac;
       - name: Releasing assets
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.0.5
         with:
           files: target/${{ matrix.target }}/release/ncspot-*
         env:
