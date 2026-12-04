@@ -325,7 +325,7 @@ impl Spotify {
         self.get_elapsed().unwrap_or_else(|| Duration::from_secs(0))
             + self
                 .get_since()
-                .map(|t| t.elapsed().unwrap())
+                .map(|t| t.elapsed().unwrap_or_default())
                 .unwrap_or_else(|| Duration::from_secs(0))
     }
 
@@ -586,5 +586,13 @@ mod tests {
     fn parse_playlist_uri() {
         let uri_type = "spotify:playlist:37i9dQZF1DX36Xw4IJIVKA".parse();
         assert!(matches!(uri_type, Ok(UriType::Playlist)));
+    }
+
+    #[test]
+    fn progress_survives_clock_going_backwards() {
+        let cfg = config::Config::new_for_test();
+        let spotify = Spotify::new_for_test(cfg, EventManager::new_for_test());
+        spotify.set_since(Some(SystemTime::now() + Duration::from_secs(60)));
+        assert_eq!(spotify.get_current_progress(), Duration::ZERO);
     }
 }
