@@ -30,7 +30,7 @@ pub(crate) enum WorkerCommand {
     SetVolume(u16),
     SetShuffle(bool),
     SetRepeat { context: bool, track: bool },
-    Preload(Playable),
+    Preload(Box<Playable>),
     Shutdown,
 }
 
