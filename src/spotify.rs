@@ -268,7 +268,8 @@ impl Spotify {
         };
 
         let session = Self::create_session(&cfg).await;
-        user_tx.map(|tx| tx.send(session.username()));
+        // Spirc logs the session in, so the username is only known once the worker is up.
+        let session_handle = session.clone();
 
         let mixer_factory_opt = librespot_playback::mixer::find(Some(SoftMixer::NAME));
         let factory = mixer_factory_opt.expect("could not find softvol mixer factory");
@@ -296,6 +297,7 @@ impl Spotify {
         )
         .await;
         debug!("worker thread ready.");
+        user_tx.map(|tx| tx.send(session_handle.username()));
         worker.run_loop().await;
 
         error!("worker thread died, requesting restart");
@@ -341,7 +343,7 @@ impl Spotify {
     /// Load `track` into the [Player]. Start playing immediately if
     /// `start_playing` is true. Start playing from `position_ms` in the song.
     pub fn load(&self, track: &Playable, start_playing: bool, position_ms: u32) {
-        self.load_context(&[track.clone()], 0, start_playing, position_ms);
+        self.load_context(std::slice::from_ref(track), 0, start_playing, position_ms);
     }
 
     /// Load a queue context into the player, starting at `index`.
@@ -547,7 +549,7 @@ impl Spotify {
     /// Preload the given [Playable] in the [Player]. This makes sure it can be played immediately
     /// after the current [Playable] is finished.
     pub fn preload(&self, track: &Playable) {
-        self.send_worker(WorkerCommand::Preload(track.clone()));
+        self.send_worker(WorkerCommand::Preload(Box::new(track.clone())));
     }
 
     /// Shut down the worker thread.
