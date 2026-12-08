@@ -268,7 +268,8 @@ impl Spotify {
         };
 
         let session = Self::create_session(&cfg).await;
-        user_tx.map(|tx| tx.send(session.username()));
+        // Spirc logs the session in, so the username is only known once the worker is up.
+        let session_handle = session.clone();
 
         let mixer_factory_opt = librespot_playback::mixer::find(Some(SoftMixer::NAME));
         let factory = mixer_factory_opt.expect("could not find softvol mixer factory");
@@ -296,6 +297,7 @@ impl Spotify {
         )
         .await;
         debug!("worker thread ready.");
+        user_tx.map(|tx| tx.send(session_handle.username()));
         worker.run_loop().await;
 
         error!("worker thread died, requesting restart");
