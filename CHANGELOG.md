@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-
+- Crash when the system clock moves backwards during playback or while a
+  status message is shown
 - Quitting with `Ctrl+c` not saving the queue and playback state
 
 ## [1.5.1]

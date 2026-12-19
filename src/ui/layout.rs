@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use cursive::align::HAlign;
 use cursive::direction::Direction;
@@ -31,7 +31,7 @@ pub struct Layout {
     cmdline: EditView,
     cmdline_focus: bool,
     result: Result<Option<String>, String>,
-    result_time: Option<SystemTime>,
+    result_time: Option<Instant>,
     last_size: Vec2,
     ev: events::EventManager,
     theme: Theme,
@@ -169,7 +169,7 @@ impl Layout {
 
     pub fn set_result(&mut self, result: Result<Option<String>, String>) {
         self.result = result;
-        self.result_time = Some(SystemTime::now());
+        self.result_time = Some(Instant::now());
     }
 
     pub fn clear_cmdline(&mut self) {
@@ -181,7 +181,7 @@ impl Layout {
 
     fn get_result(&self) -> Result<Option<String>, String> {
         if let Some(t) = self.result_time
-            && t.elapsed().unwrap() > Duration::from_secs(5)
+            && t.elapsed() > Duration::from_secs(5)
         {
             return Ok(None);
         }
