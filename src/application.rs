@@ -113,6 +113,13 @@ impl Application {
             libc::raise(libc::SIGTSTP);
         });
 
+        cursive.clear_global_callbacks(cursive::event::Event::CtrlChar('c'));
+        cursive.set_on_pre_event(cursive::event::Event::CtrlChar('c'), |s| {
+            if let Some(data) = s.user_data::<UserData>().cloned() {
+                data.cmd.handle(s, Command::Quit);
+            }
+        });
+
         let event_manager = EventManager::new(cursive.cb_sink().clone());
 
         let mut spotify =
