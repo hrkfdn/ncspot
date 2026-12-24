@@ -1,6 +1,7 @@
 use cursive::view::scroll::Scroller;
 use log::info;
 use std::cmp::{Ordering, max, min};
+use std::iter::repeat_n;
 use std::sync::{Arc, RwLock};
 
 use cursive::align::HAlign;
@@ -31,6 +32,27 @@ use crate::ui::album::AlbumView;
 use crate::ui::artist::ArtistView;
 use crate::ui::contextmenu::ContextMenu;
 use crate::ui::pagination::Pagination;
+
+/// Returns the byte ranges in `text` that match the lowercase `query`, ignoring case. Lowercasing
+/// can change the length of a character (e.g. `İ`), so positions in the lowercase text can't be used
+/// for `text` directly.
+fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    // For each byte of the lowercase text, the range of the original character.
+    let mut ranges = Vec::new();
+    for (start, c) in text.char_indices() {
+        let len = c.to_lowercase().map(char::len_utf8).sum();
+        ranges.extend(repeat_n((start, start + c.len_utf8()), len));
+    }
+
+    text.to_lowercase()
+        .match_indices(query)
+        .map(|(start, matched)| (ranges[start].0, ranges[start + matched.len() - 1].1))
+        .collect()
+}
 
 pub enum MouseHandleResult {
     Handled(EventResult),
@@ -397,13 +419,7 @@ impl<I: ListItem + Clone> View for ListView<I> {
                     let fg = *printer.theme.palette.custom("search_match").unwrap();
                     let matched_style = ColorStyle::new(fg, style.back);
 
-                    let matches: Vec<(usize, usize)> = left
-                        .to_lowercase()
-                        .match_indices(&self.search_query)
-                        .map(|i| (i.0, i.0 + i.1.len()))
-                        .collect();
-
-                    for m in matches {
+                    for m in find_matches(&left, &self.search_query) {
                         printer.with_color(matched_style, |printer| {
                             printer.print((left[0..m.0].width(), 0), &left[m.0..m.1]);
                         });
@@ -805,5 +821,31 @@ impl<I: ListItem + Clone> ViewExt for ListView<I> {
         };
 
         Ok(CommandResult::Ignored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matched_text<'a>(text: &'a str, query: &str) -> Vec<&'a str> {
+        find_matches(text, query)
+            .into_iter()
+            .map(|(start, end)| &text[start..end])
+            .collect()
+    }
+
+    #[test]
+    fn find_matches_ignores_case() {
+        assert_eq!(matched_text("Abba - ABC", "ab"), ["Ab", "AB"]);
+        assert_eq!(matched_text("Abba", "x"), [""; 0]);
+        assert_eq!(matched_text("Abba", ""), [""; 0]);
+    }
+
+    #[test]
+    fn find_matches_handles_lowercase_of_different_length() {
+        assert_eq!(matched_text("İzmir", "mir"), ["mir"]);
+        assert_eq!(matched_text("İstanbul Hatırası", "hat"), ["Hat"]);
+        assert_eq!(matched_text("İİ", "i"), ["İ", "İ"]);
     }
 }
