@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Make Vim-like list search accent-insensitive
+
 ### Fixed
 - Crash when the system clock moves backwards during playback or while a
   status message is shown
