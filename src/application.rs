@@ -113,6 +113,13 @@ impl Application {
             libc::raise(libc::SIGTSTP);
         });
 
+        cursive.clear_global_callbacks(cursive::event::Event::CtrlChar('c'));
+        cursive.set_on_pre_event(cursive::event::Event::CtrlChar('c'), |s| {
+            if let Some(data) = s.user_data::<UserData>().cloned() {
+                data.cmd.handle(s, Command::Quit);
+            }
+        });
+
         let event_manager = EventManager::new(cursive.cb_sink().clone());
 
         let mut spotify =
@@ -188,6 +195,8 @@ impl Application {
         cmd_manager.register_all();
         cmd_manager.register_keybindings(&mut cursive);
 
+        let pending_count = cmd_manager.pending_count();
+
         cursive.set_user_data(Rc::new(UserDataInner { cmd: cmd_manager }));
 
         let search =
@@ -200,13 +209,22 @@ impl Application {
         #[cfg(feature = "cover")]
         let coverview = ui::cover::CoverView::new(queue.clone(), library.clone(), &configuration);
 
-        let status = ui::statusbar::StatusBar::new(queue.clone(), Arc::clone(&library));
+        let status = ui::statusbar::StatusBar::new(
+            queue.clone(),
+            Arc::clone(&library),
+            pending_count.clone(),
+        );
 
-        let mut layout =
-            ui::layout::Layout::new(status, &event_manager, theme, Arc::clone(&configuration))
-                .screen("search", search.with_name("search"))
-                .screen("library", libraryview.with_name("library"))
-                .screen("queue", queueview);
+        let mut layout = ui::layout::Layout::new(
+            status,
+            &event_manager,
+            theme,
+            Arc::clone(&configuration),
+            pending_count,
+        )
+        .screen("search", search.with_name("search"))
+        .screen("library", libraryview.with_name("library"))
+        .screen("queue", queueview);
 
         #[cfg(feature = "cover")]
         layout.add_screen("cover", coverview.with_name("cover"));

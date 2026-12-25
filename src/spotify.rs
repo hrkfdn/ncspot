@@ -86,8 +86,16 @@ impl Spotify {
         let (user_tx, user_rx) = oneshot::channel();
         spotify.start_worker(Some(user_tx))?;
         let user = ASYNC_RUNTIME.get().unwrap().block_on(user_rx).ok();
+        // a login's access token expires, the stored credentials don't
+        if let Some(saved) = Cache::new(Some(config::cache_path("librespot")), None, None, None)
+            .ok()
+            .and_then(|cache| cache.credentials())
+            .filter(|saved| saved.username == user)
+        {
+            spotify.credentials = saved;
+        }
         let volume = cfg.state().volume;
-        spotify.set_volume(volume, true);
+        spotify.set_volume(volume, false);
 
         spotify.api.set_worker_channel(spotify.channel.clone());
         spotify
@@ -152,12 +160,18 @@ impl Spotify {
             client_id: SPOTIFY_CLIENT_ID.to_string(),
             ..Default::default()
         };
-        match env::var("http_proxy") {
-            Ok(proxy) => {
-                info!("Setting HTTP proxy {proxy}");
+        match cfg
+            .values()
+            .proxy
+            .clone()
+            .map(|proxy| proxy.trim().to_owned())
+            .or_else(|| env::var("http_proxy").ok())
+        {
+            Some(proxy) if !proxy.is_empty() => {
+                info!("Setting proxy {proxy}");
                 session_config.proxy = Url::parse(&proxy).ok();
             }
-            Err(_) => debug!("No HTTP proxy set"),
+            _ => debug!("No proxy set"),
         }
         if let Some(ap_port) = cfg.values().ap_port {
             session_config.ap_port = Some(ap_port)
@@ -261,7 +275,7 @@ impl Spotify {
             ..Default::default()
         };
 
-        let session = Self::create_session(&cfg, credentials)
+        let session = Self::create_session(&cfg, credentials.clone())
             .await
             .expect("Could not create session");
         user_tx.map(|tx| tx.send(session.username()));
@@ -273,11 +287,12 @@ impl Spotify {
         mixer.set_volume(volume);
 
         let audio_format: librespot_playback::config::AudioFormat = Default::default();
+        let backend_cfg = cfg.clone();
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
-            move || (backend)(cfg.values().backend_device.clone(), audio_format),
+            move || (backend)(backend_cfg.values().backend_device.clone(), audio_format),
         );
         let player_events = player.get_player_event_channel();
 
@@ -288,6 +303,8 @@ impl Spotify {
             session,
             player,
             mixer,
+            cfg,
+            credentials,
         );
         debug!("worker thread ready.");
         worker.run_loop().await;
@@ -308,7 +325,7 @@ impl Spotify {
         self.get_elapsed().unwrap_or_else(|| Duration::from_secs(0))
             + self
                 .get_since()
-                .map(|t| t.elapsed().unwrap())
+                .map(|t| t.elapsed().unwrap_or_default())
                 .unwrap_or_else(|| Duration::from_secs(0))
     }
 
@@ -569,5 +586,13 @@ mod tests {
     fn parse_playlist_uri() {
         let uri_type = "spotify:playlist:37i9dQZF1DX36Xw4IJIVKA".parse();
         assert!(matches!(uri_type, Ok(UriType::Playlist)));
+    }
+
+    #[test]
+    fn progress_survives_clock_going_backwards() {
+        let cfg = config::Config::new_for_test();
+        let spotify = Spotify::new_for_test(cfg, EventManager::new_for_test());
+        spotify.set_since(Some(SystemTime::now() + Duration::from_secs(60)));
+        assert_eq!(spotify.get_current_progress(), Duration::ZERO);
     }
 }

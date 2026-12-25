@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -37,6 +38,8 @@ pub struct WebApi {
     worker_channel: Arc<RwLock<Option<mpsc::UnboundedSender<WorkerCommand>>>>,
     /// Time at which the token expires.
     token_expiration: Arc<RwLock<DateTime<Utc>>>,
+    /// Calls that were still rate limited after waiting.
+    rate_limit_failures: Arc<AtomicUsize>,
 }
 
 impl Default for WebApi {
@@ -55,6 +58,7 @@ impl Default for WebApi {
             user: None,
             worker_channel: Arc::new(RwLock::new(None)),
             token_expiration: Arc::new(RwLock::new(Utc::now())),
+            rate_limit_failures: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -62,6 +66,11 @@ impl Default for WebApi {
 impl WebApi {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The username of the logged in user.
+    pub fn user(&self) -> Option<String> {
+        self.user.clone()
     }
 
     /// Set the username for use with the API.
@@ -111,6 +120,11 @@ impl WebApi {
         }))
     }
 
+    /// Number of calls so far that were still rate limited after waiting.
+    pub fn rate_limit_failures(&self) -> usize {
+        self.rate_limit_failures.load(Ordering::Relaxed)
+    }
+
     /// Execute `api_call` and retry once if a rate limit occurs.
     fn api_with_retry<F, R>(&self, api_call: F) -> Option<R>
     where
@@ -129,7 +143,14 @@ impl WebApi {
                                 .and_then(|v| v.parse::<u64>().ok());
                             debug!("rate limit hit. waiting {waiting_duration:?} seconds");
                             thread::sleep(Duration::from_secs(waiting_duration.unwrap_or(0)));
-                            api_call(&self.api).ok()
+                            let result = api_call(&self.api);
+                            if let Err(ClientError::Http(error)) = &result
+                                && let HttpError::StatusCode(response) = error.as_ref()
+                                && response.status() == 429
+                            {
+                                self.rate_limit_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            result.ok()
                         }
                         401 => {
                             debug!("token unauthorized. trying refresh..");
@@ -510,7 +531,7 @@ impl WebApi {
         let spotify = self.clone();
         let show_id = show_id.to_string();
         let fetch_page = move |offset: u32| {
-            debug!("fetching show {} episodes, offset: {}", &show_id, offset);
+            debug!("fetching show {} episodes, offset: {}", show_id, offset);
             spotify.api_with_retry(|api| {
                 match api.get_shows_episodes_manual(
                     ShowId::from_id(&show_id).unwrap(),

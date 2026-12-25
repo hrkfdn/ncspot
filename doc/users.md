@@ -65,6 +65,20 @@ built `ncspot` with MPRIS support, you may be able to use media keys to control
 playback depending on your desktop environment settings. Have a look at the
 [configuration section](#configuration) if you want to set custom bindings.
 
+### Count Prefixes
+Like Vim, many keys can be prefixed with a number to repeat them that many
+times. For example, <kbd>1</kbd><kbd>0</kbd><kbd>j</kbd> moves the selection
+down 10 rows and <kbd>3</kbd><kbd>Space</kbd> queues the next 3 items. The
+count being typed is shown in the status bar, and is cancelled by
+<kbd>Escape</kbd> or by opening the search/command prompt.
+
+Counts apply to the movement keys, <kbd>Space</kbd> and <kbd>.</kbd>, seeking
+(<kbd>F</kbd>/<kbd>B</kbd> and their <kbd>Shift</kbd> variants), volume
+(<kbd>+</kbd>/<kbd>-</kbd>/<kbd>[</kbd>/<kbd>]</kbd>), track skipping
+(<kbd><</kbd>/<kbd>></kbd>) and search occurrences (<kbd>n</kbd>/<kbd>N</kbd>).
+One-shot, toggle and menu commands (e.g. <kbd>O</kbd>, <kbd>A</kbd>,
+<kbd>M</kbd>, <kbd>Return</kbd>, <kbd>R</kbd>, <kbd>Z</kbd>) ignore the count.
+
 ### Navigation
 | Key               | Command                                                                       |
 |-------------------|-------------------------------------------------------------------------------|
@@ -75,7 +89,7 @@ playback depending on your desktop environment settings. Have a look at the
 | <kbd>F8</kbd>     | Album Art (if built with the `cover` feature).                                |
 | <kbd>/</kbd>      | Open a Vim-like search bar (See [specific commands](#vim-like-search-bar)).   |
 | <kbd>:</kbd>      | Open a Vim-like command prompt (See [specific commands](#vim-like-commands)). |
-| <kbd>Escape</kbd> | Close Vim-like search bar or command prompt.                                  |
+| <kbd>Escape</kbd> | Close Vim-like search bar, command prompt, or Search screen.                  |
 | <kbd>Q</kbd>      | Quit `ncspot`.                                                                |
 | <kbd>g</kbd>      | Go to the top of the current view (Vim motion).                               |
 | <kbd>G</kbd>      | Go to the bottom of the current view (Vim motion).                            |
@@ -154,8 +168,9 @@ When pressing <kbd>O</kbd>:
 | <kbd>N</kbd> | Next search occurrence.     |
 
 ### Vim-Like Commands
-You can open a Vim-style command prompt using <kbd>:</kbd>, and close it at any
-time with <kbd>Escape</kbd>.
+You can open a Vim-style command prompt using <kbd>:</kbd>,
+trigger command completion by pressing <kbd>Tab</kbd>
+and close it at any time with <kbd>Escape</kbd>.
 
 The following is an abridged list of the more useful commands. For the full list, see [source code](/src/command.rs).
 
@@ -319,8 +334,27 @@ To disable a default keybinding, set its command to `noop`:
 </details>
 
 ### Proxy
-`ncspot` will respect system proxy settings defined via the `http_proxy`
-environment variable.
+
+All of ncspot's network traffic (the Spotify access point, the Spotify APIs,
+the OAuth login flow and cover art downloads) can be routed through a proxy
+configured in the configuration file:
+
+```toml
+# HTTP CONNECT proxy (optionally with credentials)
+proxy = "http://user:password@foo.bar:4444"
+
+# SOCKS5 proxy with remote DNS resolution (the proxy resolves hostnames)
+proxy = "socks5h://foo.bar:1080"
+proxy = "socks5h://user:password@foo.bar:1080"
+```
+
+`socks5://` is accepted as an alias for `socks5h://`; in both cases the
+hostname is resolved by the proxy, which is usually what you want when local
+DNS is unusable.
+
+Alternatively, the legacy behavior is still supported: without a `proxy`
+setting, ncspot honours the `http_proxy` environment variable (HTTP CONNECT
+proxies only).
 
 ```sh
 # In sh-like shells
