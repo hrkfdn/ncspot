@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Make Vim-like list search accent-insensitive
+
 ### Fixed
 - Crash when the system clock moves backwards during playback or while a
   status message is shown
@@ -55,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Draw cover art directly in supported terminals using terminal image
   protocols, falling back to block rendering when unsupported
+- Match accented characters in the Vim-like list search
 
 ### Fixed
 
