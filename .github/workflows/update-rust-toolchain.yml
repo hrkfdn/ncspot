@@ -4,13 +4,17 @@ on:
   schedule:
     - cron: '0 9 * * wed' # runs at 9 am on every wednesday
 
+# The branch and the pull request are pushed with GH_TOKEN_FOR_UPDATES, not the job token.
+permissions:
+  contents: read
+
 jobs:
   update-rust-toolchain:
     name: "Update Rust Toolchain (rust-toolchain.toml)"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: update rust toolchain
