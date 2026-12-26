@@ -194,9 +194,15 @@ impl Config {
     /// Create a default configuration from in-memory defaults, without touching the filesystem.
     #[cfg(test)]
     pub fn new_for_test() -> std::sync::Arc<Self> {
+        Self::with_values_for_test(ConfigValues::default())
+    }
+
+    /// Create a configuration from the given in-memory values, without touching the filesystem.
+    #[cfg(test)]
+    pub fn with_values_for_test(values: ConfigValues) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             filename: String::new(),
-            values: RwLock::new(ConfigValues::default()),
+            values: RwLock::new(values),
             state: RwLock::new(UserState::default()),
         })
     }

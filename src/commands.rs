@@ -115,18 +115,29 @@ impl CommandManager {
             HashMap::new()
         };
         let custom_bindings: Option<HashMap<String, String>> = config.keybindings.clone();
+        let mut custom_kb = HashMap::new();
 
         for (key, commands) in custom_bindings.unwrap_or_default() {
             match parse(&commands) {
                 Ok(cmds) => {
                     info!("Custom keybinding: {key} -> {cmds:?}");
-                    kb.insert(key, cmds);
+                    custom_kb.insert(key, cmds);
                 }
                 Err(err) => {
                     error!("Invalid command(s) for key {key}-\"{commands}\": {err}");
                 }
             }
         }
+
+        // The same key can be spelled differently (e.g. "P" and "Shift+p"), so
+        // compare the parsed events to find the defaults that are overridden.
+        kb.retain(|default, _| {
+            let event = Self::parse_keybinding(default);
+            !custom_kb
+                .keys()
+                .any(|custom| Self::parse_keybinding(custom) == event)
+        });
+        kb.extend(custom_kb);
 
         kb
     }
@@ -743,7 +754,33 @@ impl CommandManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_COUNT, accumulate_count};
+    use super::{CommandManager, MAX_COUNT, accumulate_count};
+    use crate::config::{Config, ConfigValues};
+    use cursive::event::Event;
+
+    fn commands_for(event: Event, config: &str) -> Vec<String> {
+        let values: ConfigValues = toml::from_str(config).unwrap();
+        CommandManager::get_bindings(&Config::with_values_for_test(values))
+            .iter()
+            .filter(|(key, _)| CommandManager::parse_keybinding(key).as_ref() == Some(&event))
+            .flat_map(|(_, commands)| commands.iter().map(ToString::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn custom_keybinding_replaces_default_for_same_key() {
+        for key in ["P", "Shift+p", "Shift+P"] {
+            let config = format!("[keybindings]\n\"{key}\" = \"move playing\"");
+            assert_eq!(commands_for(Event::Char('P'), &config), ["move playing"]);
+        }
+    }
+
+    #[test]
+    fn custom_keybinding_keeps_other_defaults() {
+        let config = "[keybindings]\n\"P\" = \"noop\"";
+        assert_eq!(commands_for(Event::Char('P'), config), ["noop"]);
+        assert_eq!(commands_for(Event::Char('p'), config), ["move playing"]);
+    }
 
     #[test]
     fn accumulates_digits() {
