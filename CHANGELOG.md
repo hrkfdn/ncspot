@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Crash when the system clock moves backwards during playback or while a
   status message is shown
 - Quitting with `Ctrl+c` not saving the queue and playback state
+- Custom keybindings written as a plain uppercase letter (e.g. `P`) running in
+  addition to the default `Shift+` binding instead of replacing it
 
 ## [1.5.1]
 
